@@ -112,13 +112,14 @@ func setAddrs(addrs []string) []string {
 
 func natsErrHandler(nc *nats.Conn, sub *nats.Subscription, natsErr error) {
 	fmt.Printf("%v\n", natsErr)
-	if natsErr == nats.ErrSlowConsumer {
-		pendingMsgs, _, err := sub.Pending()
-		if err != nil {
-			log.Error(fmt.Errorf("couldn't get pending messages: %v", err))
+	if natsErr == nats.ErrSlowConsumer && sub != nil {
+		pendingMsgs, pendingBytes, pendingErr := sub.Pending()
+		dropped, droppedErr := sub.Dropped()
+		if pendingErr != nil || droppedErr != nil {
+			log.Error(fmt.Sprintf("NATS slow consumer subject=%q pending_error=%v dropped_error=%v", sub.Subject, pendingErr, droppedErr))
 			return
 		}
-		log.Error(fmt.Errorf("falling behind with %d pending messages on subject %q ", pendingMsgs, sub.Subject))
+		log.Error(fmt.Sprintf("NATS slow consumer subject=%q queue=%q dropped_total=%d pending_msgs=%d pending_bytes=%d", sub.Subject, sub.Queue, dropped, pendingMsgs, pendingBytes))
 	}
 }
 
@@ -263,7 +264,9 @@ func (n *nConn) Subscribe(topic string, handler Handler, opts ...SubscribeOption
 		var m Message
 		m.Header = map[string]string{"Content-Type": "application/json"}
 		m.Body = msg.Data
-		handler(&Publication{m: &m, t: msg.Subject, reply: msg.Reply})
+		if err := handler(&Publication{m: &m, t: msg.Subject, reply: msg.Reply}); err != nil {
+			log.Error(fmt.Sprintf("NATS handler error subject=%q queue=%q err=%v", msg.Subject, opt.Queue, err))
+		}
 	}
 
 	var sub *nats.Subscription

@@ -118,7 +118,7 @@ func (h *Ctrl) nodeUpdate(ctx context.Context, frame *json.RawMessage) error {
 	n := &xctrl.Node{}
 	err := json.Unmarshal(*frame, n)
 	if err != nil {
-		fmt.Errorf("jsonrpc parse error:%v", err)
+		log.Error(fmt.Sprintf("node update parse error: %v", err))
 		return nil
 	}
 	log.Tracef("Node Status: %s, %s, %s, %s, %d",
@@ -166,13 +166,12 @@ func (h *Ctrl) handleRequest(handler RequestHandler, event nats.Event) error {
 	message := &Request{}
 	err := json.Unmarshal(event.Message().Body, message)
 	if err != nil {
-		fmt.Errorf("event parse error:%v", err)
-		return nil
+		return fmt.Errorf("request parse error: %w", err)
 	}
 	go func() {
 		defer func() {
 			if err := recover(); err != nil {
-				fmt.Errorf("%s | %s ==> [painc] %v\n%s", event.Topic(), message.Method, err, string(debug.Stack()))
+				log.Error(fmt.Sprintf("request handler panic subject=%q method=%q err=%v\n%s", event.Topic(), message.Method, err, debug.Stack()))
 			}
 		}()
 		handler.Request(message, event)
@@ -183,8 +182,7 @@ func (h *Ctrl) handleRequest(handler RequestHandler, event nats.Event) error {
 // handleChannel 处理channel 事件
 func (h *Ctrl) handleChannel(handler AppHandler, message *Message, natsEvent nats.Event) error {
 	if message.Params == nil {
-		fmt.Print("recved nil param ", message.Params)
-		return nil
+		return fmt.Errorf("%s: missing params", message.Method)
 	}
 	channel := new(Channel)
 	channel.userData = nil
@@ -192,7 +190,7 @@ func (h *Ctrl) handleChannel(handler AppHandler, message *Message, natsEvent nat
 		dtmfEvent := new(xctrl.DTMFEvent)
 		err := json.Unmarshal(*message.Params, dtmfEvent)
 		if err != nil {
-			return fmt.Errorf("%s: application json parse error %+v", natsEvent.Topic(), natsEvent.Error())
+			return fmt.Errorf("%s: params parse error: %w", message.Method, err)
 		}
 		channel.ChannelEvent = new(xctrl.ChannelEvent)
 		channel.Dtmf = dtmfEvent.DtmfDigit
@@ -202,7 +200,7 @@ func (h *Ctrl) handleChannel(handler AppHandler, message *Message, natsEvent nat
 	} else {
 		err := json.Unmarshal(*message.Params, channel)
 		if err != nil {
-			return fmt.Errorf("%s: application json parse error %+v", natsEvent.Topic(), natsEvent.Error())
+			return fmt.Errorf("%s: params parse error: %w", message.Method, err)
 		}
 	}
 	if channel.ChannelEvent != nil {
@@ -280,7 +278,7 @@ func (c *Ctrl) handleApp(handler AppHandler, natsEvent nats.Event) error {
 
 	switch message.Method {
 	case "Event.Channel":
-		c.handleChannel(handler, &message, natsEvent)
+		err = c.handleChannel(handler, &message, natsEvent)
 	default:
 		defer func() {
 			if err := recover(); err != nil {
@@ -290,13 +288,13 @@ func (c *Ctrl) handleApp(handler AppHandler, natsEvent nats.Event) error {
 
 		if c.forkDTMFEvent && message.Method == "Event.DTMF" {
 			// fork this event and deliver to the Event Channel Thread
-			c.handleChannel(handler, &message, natsEvent)
+			err = c.handleChannel(handler, &message, natsEvent)
 		}
 
 		handler.Event(&message, natsEvent)
 	}
 
-	return nil
+	return err
 }
 
 func processEvent(handler EventHandler, natsEvent nats.Event) {

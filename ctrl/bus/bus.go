@@ -3,7 +3,10 @@ package bus
 import (
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"time"
+
+	"git.xswitch.cn/xswitch/proto/xctrl/util/log"
 )
 
 const (
@@ -73,7 +76,30 @@ func newSubscriberGroup(subject string) *subscriberGroup {
 	}
 }
 
+type dropCounter struct {
+	total uint64
+	burst uint64
+}
+
+func (d *dropCounter) record(level log.Level, reason string, ev *Event, queue string) {
+	const limit = 10
+	total := atomic.AddUint64(&d.total, 1)
+	// 每种原因每秒最多记录 10 条明细，其余在窗口结束时汇总。
+	if n := atomic.AddUint64(&d.burst, 1); n == 1 {
+		time.AfterFunc(time.Second, func() {
+			if count := atomic.SwapUint64(&d.burst, 0); count > limit {
+				log.WithLevel(level, fmt.Sprintf("bus event dropped reason=%s dropped_total=%d suppressed=%d", reason, atomic.LoadUint64(&d.total), count-limit))
+			}
+		})
+	} else if n > limit {
+		return
+	}
+	log.WithLevel(level, fmt.Sprintf("bus event dropped reason=%s dropped_total=%d topic=%q flag=%q queue=%q", reason, total, ev.Topic, ev.Flag, queue))
+}
+
 type eventBus struct {
+	busFull, queueFull, noSubscriber, noQueue dropCounter
+
 	subscribers map[string]*subscriberGroup
 	queues      map[string]*queue
 	ch          chan *Subscriber
@@ -146,11 +172,13 @@ func (h *eventBus) mainLoop() {
 				if subgroup, ok := h.subscribers[ev.Topic]; ok {
 					for _, sub := range subgroup.subscribers {
 						if sub.queue != "" {
-							bus.publishToQueue(sub, ev)
+							h.publishToQueue(sub, ev)
 						} else {
 							go sub.runWithRecovery(ev)
 						}
 					}
+				} else {
+					h.noSubscriber.record(log.LevelWarn, "no_subscriber", ev, "")
 				}
 			}
 		}
@@ -170,7 +198,10 @@ func (h *eventBus) publishToQueue(s *Subscriber, ev *Event) {
 		select {
 		case q.inbound <- newEv:
 		default:
+			h.queueFull.record(log.LevelError, "queue_full", ev, s.queue)
 		}
+	} else {
+		h.noQueue.record(log.LevelError, "no_queue", ev, s.queue)
 	}
 }
 
@@ -200,15 +231,19 @@ func NewEvent(flag string, topic string, data interface{}, params interface{}) *
 
 // Publish 发布事件
 func Publish(ev *Event) {
+	bus.publish(ev)
+}
+
+func (h *eventBus) publish(ev *Event) {
 	s := &Subscriber{
 		action: "event",
 		event:  ev,
 	}
 
 	select {
-	case bus.ch <- s:
+	case h.ch <- s:
 	default:
-		fmt.Errorf("event inbound chan block drop event")
+		h.busFull.record(log.LevelError, "bus_full", ev, "")
 	}
 }
 
