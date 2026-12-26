@@ -164,7 +164,8 @@ func (r *ctrlClient) Call(ctx context.Context, request client.Request, response 
 	// should we noop right here?
 	select {
 	case <-ctx.Done():
-		return errors.Timeout("nats.jsonrpc.client", "%v", ctx.Err())
+		detail := timeoutDetail(request, callOpts, 0, "request not sent", ctx.Err().Error())
+		return errors.Timeout("nats.jsonrpc.client", "%s", detail)
 	default:
 	}
 
@@ -179,6 +180,25 @@ func (r *ctrlClient) Call(ctx context.Context, request client.Request, response 
 	// make the call
 	err := rcall(ctx, request, response, callOpts)
 	return err
+}
+
+func timeoutDetail(req client.Request, opts client.CallOptions, elapsed time.Duration, stage, reason string) string {
+	timeout := opts.RequestTimeout
+	if timeout < 0 {
+		timeout = 0 // The context deadline had already passed before sending.
+	}
+	detail := fmt.Sprintf("%s: %s, timeout=%s, elapsed=%s", req.Method(), stage, timeout, elapsed.Round(time.Millisecond))
+	if len(opts.Address) > 0 && opts.Address[0] != "" {
+		detail += ", subject=" + opts.Address[0]
+	}
+	if body, ok := req.Body().(interface{ GetUuid() string }); ok && body.GetUuid() != "" {
+		detail += ", uuid=" + body.GetUuid()
+	}
+	if reason != "" {
+		detail += ", error=" + reason
+	}
+	log.Error("nats.jsonrpc.client code=408 " + detail)
+	return detail
 }
 
 func (r *ctrlClient) call(ctx context.Context, req client.Request, resp interface{}, opts client.CallOptions) error {
@@ -205,9 +225,8 @@ func (r *ctrlClient) call(ctx context.Context, req client.Request, resp interfac
 		return errors.BadRequest("nats.jsonrpc.client", "The address cannot be empty")
 	}
 
-	requestTimeout := opts.RequestTimeout
-	if requestTimeout == 0 {
-		requestTimeout = defaultTimeout
+	if opts.RequestTimeout == 0 {
+		opts.RequestTimeout = defaultTimeout
 	}
 
 	if opts.Async || r.async {
@@ -221,23 +240,20 @@ func (r *ctrlClient) call(ctx context.Context, req client.Request, resp interfac
 	var msg *nats.Message
 	var rsp Response
 
+	started := time.Now()
 	if r.aservice {
 		msg, err = r.conn.RequestWithContext(ctx, address, body)
 	} else {
-		msg, err = r.conn.Request(address, body, requestTimeout)
+		msg, err = r.conn.Request(address, body, opts.RequestTimeout)
 	}
 
 	if err != nil {
-		if err.Error() == "context canceled" {
+		switch err.Error() {
+		case "context canceled":
 			return errors.Canceled("nats.jsonrpc.client", "%v", err)
-		}
-
-		if err.Error() == "nats: timeout" {
-			return errors.Timeout("nats.jsonrpc.client", "%v", err)
-		}
-
-		if err.Error() == "context deadline exceeded" {
-			return errors.Timeout("nats.jsonrpc.client", "%v", err)
+		case "nats: timeout", "context deadline exceeded":
+			detail := timeoutDetail(req, opts, time.Since(started), "request timeout", err.Error())
+			return errors.Timeout("nats.jsonrpc.client", "%s", detail)
 		}
 
 		return errors.InternalServerError("nats.jsonrpc.client", "%s: request: %v", request.Method, err)
@@ -252,7 +268,7 @@ func (r *ctrlClient) call(ctx context.Context, req client.Request, resp interfac
 		log.Errorf("nats.jsonrpc.client %v", rpcErr)
 		return rpcErr
 	}
-	enrichServerError(request.Method, resp, msg.Body)
+	enrichErrorResponse(req, opts, started, resp, msg.Body)
 	return nil
 }
 

@@ -26,6 +26,69 @@ func (c responseConn) Publish(string, []byte, ...nats.PublishOption) error {
 	return c.err
 }
 
+func (c responseConn) RequestWithContext(ctx context.Context, subject string, data []byte) (*nats.Message, error) {
+	return c.Request(subject, data, 0)
+}
+
+func TestTimeoutDetails(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		conn          responseConn
+		stage, reason string
+	}{
+		{"nats", responseConn{err: fmt.Errorf("nats: timeout")}, "request timeout", "nats: timeout"},
+		{"context", responseConn{err: context.DeadlineExceeded}, "request timeout", "context deadline exceeded"},
+		{"expired", responseConn{}, "request not sent", "context deadline exceeded"},
+		{"canceled", responseConn{}, "request not sent", "context canceled"},
+		{"server", responseConn{body: `{"result":{"code":408,"message":"Request Timeout","data":{"reason":"media timeout","token":"private"}}}`}, "server timeout", "media timeout"},
+		{"server detail", responseConn{body: `{"result":{"code":408,"message":"Internal Server Error","detail":"dial timeout"}}`}, "server timeout", "dial timeout"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			c := newClient(tt.conn, false)
+			budget := "timeout=5s"
+			switch tt.name {
+			case "context":
+				c.SetAService()
+			case "expired":
+				expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				ctx, budget = expired, "timeout=0s"
+			case "canceled":
+				canceled, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = canceled
+			}
+			svc := xctrl.NewXNodeService("", c)
+			resp, err := svc.Answer(ctx, &xctrl.AnswerRequest{Uuid: "c1"}, WithAddress("n1"), WithRequestTimeout(5*time.Second))
+			var detail string
+			if tt.conn.body != "" {
+				if err != nil || resp.GetCode() != 408 {
+					t.Fatalf("expected server response 408, got %v, %v", resp, err)
+				}
+				detail = resp.Message
+			} else {
+				if err == nil || resp != nil {
+					t.Fatalf("expected client timeout, got %v, %v", resp, err)
+				}
+				e := errors.Parse(err.Error())
+				if e.Code != 408 {
+					t.Fatal(e)
+				}
+				detail = e.Detail
+			}
+			for _, part := range []string{"XNode.Answer: " + tt.stage, budget, "elapsed=", "subject=cn.xswitch.node.n1", "uuid=c1", "error=" + tt.reason} {
+				if !strings.Contains(detail, part) {
+					t.Errorf("missing %q in %q", part, detail)
+				}
+			}
+			if strings.Contains(detail, "private") {
+				t.Error("timeout detail included unrelated response data")
+			}
+		})
+	}
+}
+
 func TestAsyncPublishError(t *testing.T) {
 	conn := responseConn{err: fmt.Errorf("nats: connection closed")}
 	svc := xctrl.NewXNodeService("", newClient(conn, false))
@@ -62,7 +125,7 @@ func TestResponseMessage(t *testing.T) {
 		{"nested error", `{"code":500,"error":{"message":"media not ready"}}`, 500, "Internal Server Error: XNode.Answer: media not ready"},
 		{"no detail", `{"code":500,"message":"Internal Server Error","node_uuid":"n1","uuid":"c1","data":{"token":"private"}}`, 500, "Internal Server Error: XNode.Answer: server returned no error details (node_uuid=n1, uuid=c1)"},
 		{"specific message", `{"code":500,"message":"channel already answered"}`, 500, "channel already answered"},
-		{"other code", `{"code":408,"message":"Internal Server Error","detail":"ignored"}`, 408, "Internal Server Error"},
+		{"other code", `{"code":410,"message":"Internal Server Error","detail":"ignored"}`, 410, "Internal Server Error"},
 		{"success", `{"code":200,"message":"OK"}`, 200, "OK"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

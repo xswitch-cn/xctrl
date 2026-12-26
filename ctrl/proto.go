@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"git.xswitch.cn/xswitch/proto/go/proto/xctrl"
+	"git.xswitch.cn/xswitch/proto/xctrl/client"
 	"git.xswitch.cn/xswitch/proto/xctrl/errors"
 	"git.xswitch.cn/xswitch/proto/xctrl/metadata"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -83,31 +85,36 @@ func genericServerError(s string) bool {
 	return s == "" || strings.EqualFold(s, internalServerError)
 }
 
-// Only decode the original result again for generic 500s. Generated response
-// types share code/message but may have discarded the server's detail fields.
-func enrichServerError(method string, resp interface{}, body []byte) {
+// Generated responses may discard diagnostic fields. Only decode the original
+// result again for timeouts and generic 500s.
+func enrichErrorResponse(req client.Request, opts client.CallOptions, started time.Time, resp interface{}, body []byte) {
+	var code int32
+	var message string
 	var setMessage func(string)
 	switch r := resp.(type) {
 	case *xctrl.XNativeJSResponse:
-		if r == nil || r.Code != 500 || !genericServerError(r.Message) {
+		if r == nil {
 			return
 		}
+		code, message = r.Code, r.Message
 		setMessage = func(text string) { r.Message = text }
 	case interface {
 		protoreflect.ProtoMessage
 		GetCode() int32
 		GetMessage() string
 	}:
-		if r.GetCode() != 500 || !genericServerError(r.GetMessage()) {
-			return
+		code, message = r.GetCode(), r.GetMessage()
+		setMessage = func(text string) {
+			m := r.ProtoReflect()
+			field := m.Descriptor().Fields().ByName("message")
+			if field != nil && field.Kind() == protoreflect.StringKind && !field.IsList() {
+				m.Set(field, protoreflect.ValueOfString(text))
+			}
 		}
-		m := r.ProtoReflect()
-		field := m.Descriptor().Fields().ByName("message")
-		if field == nil || field.Kind() != protoreflect.StringKind || field.IsList() {
-			return
-		}
-		setMessage = func(text string) { m.Set(field, protoreflect.ValueOfString(text)) }
 	default:
+		return
+	}
+	if code != 408 && (code != 500 || !genericServerError(message)) {
 		return
 	}
 
@@ -117,7 +124,17 @@ func enrichServerError(method string, resp interface{}, body []byte) {
 	if json.Unmarshal(body, &rpc) != nil || rpc.Result == nil {
 		return
 	}
-	setMessage(serverErrorMessage(method, rpc.Result, false))
+	if code == 408 {
+		reason := errorDetail(rpc.Result)
+		if reason == "" || strings.EqualFold(reason, "Request Timeout") {
+			if data, ok := rpc.Result["data"].(map[string]interface{}); ok {
+				reason = errorDetail(data)
+			}
+		}
+		setMessage(timeoutDetail(req, opts, time.Since(started), "server timeout", reason))
+		return
+	}
+	setMessage(serverErrorMessage(req.Method(), rpc.Result, false))
 }
 
 func serverErrorMessage(method string, fields map[string]interface{}, rpcError bool) string {
