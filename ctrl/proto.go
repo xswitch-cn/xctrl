@@ -4,8 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
+	"git.xswitch.cn/xswitch/proto/go/proto/xctrl"
+	"git.xswitch.cn/xswitch/proto/xctrl/errors"
 	"git.xswitch.cn/xswitch/proto/xctrl/metadata"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // Request RPC 请求对象
@@ -55,11 +59,114 @@ func (m *Message) String() string {
 	return string(b)
 }
 
-func (r *Response) getError() error {
+func (r *Response) getError(method string) error {
 	if r.Error == nil {
 		return nil
 	}
-	return fmt.Errorf("%v", r.Error)
+	// Keep the v1.2 SDK's 500 code and include the remote RPC code in the detail.
+	fields, _ := r.Error.(map[string]interface{})
+	if text, ok := r.Error.(string); ok {
+		if !strings.HasPrefix(strings.TrimSpace(text), "{") || json.Unmarshal([]byte(text), &fields) != nil {
+			fields = map[string]interface{}{"message": text}
+		}
+	}
+	if code, ok := fields["code"].(float64); ok && code != 500 {
+		method = fmt.Sprintf("%s (RPC code %v)", method, code)
+	}
+	return errors.InternalServerError("nats.jsonrpc.client", "%s", serverErrorMessage(method, fields, true))
+}
+
+const internalServerError = "Internal Server Error"
+
+func genericServerError(s string) bool {
+	s = strings.TrimSpace(s)
+	return s == "" || strings.EqualFold(s, internalServerError)
+}
+
+// Only decode the original result again for generic 500s. Generated response
+// types share code/message but may have discarded the server's detail fields.
+func enrichServerError(method string, resp interface{}, body []byte) {
+	var setMessage func(string)
+	switch r := resp.(type) {
+	case *xctrl.XNativeJSResponse:
+		if r == nil || r.Code != 500 || !genericServerError(r.Message) {
+			return
+		}
+		setMessage = func(text string) { r.Message = text }
+	case interface {
+		protoreflect.ProtoMessage
+		GetCode() int32
+		GetMessage() string
+	}:
+		if r.GetCode() != 500 || !genericServerError(r.GetMessage()) {
+			return
+		}
+		m := r.ProtoReflect()
+		field := m.Descriptor().Fields().ByName("message")
+		if field == nil || field.Kind() != protoreflect.StringKind || field.IsList() {
+			return
+		}
+		setMessage = func(text string) { m.Set(field, protoreflect.ValueOfString(text)) }
+	default:
+		return
+	}
+
+	var rpc struct {
+		Result map[string]interface{} `json:"result"`
+	}
+	if json.Unmarshal(body, &rpc) != nil || rpc.Result == nil {
+		return
+	}
+	setMessage(serverErrorMessage(method, rpc.Result, false))
+}
+
+func serverErrorMessage(method string, fields map[string]interface{}, rpcError bool) string {
+	prefix := internalServerError + ": " + method + ": "
+	detail := errorDetail(fields)
+	if detail != "" && !rpcError {
+		return prefix + detail
+	}
+	// A result's data can contain arbitrary business data, not an error.
+	var reason string
+	if data, ok := fields["data"].(map[string]interface{}); ok {
+		reason = errorDetail(data)
+	} else if text, ok := fields["data"].(string); ok && !genericServerError(text) {
+		text = strings.TrimSpace(text)
+		if rpcError || strings.HasPrefix(text, "-ERR ") {
+			reason = text
+		}
+	}
+	if detail == "" {
+		detail = reason
+	} else if reason != "" && reason != detail {
+		detail += ": " + reason
+	}
+	if detail != "" {
+		return prefix + detail
+	}
+	text := prefix + "server returned no error details"
+	var ids []string
+	for _, key := range []string{"node_uuid", "uuid"} {
+		if id, _ := fields[key].(string); id != "" {
+			ids = append(ids, key+"="+id)
+		}
+	}
+	if len(ids) > 0 {
+		text += " (" + strings.Join(ids, ", ") + ")"
+	}
+	return text
+}
+
+func errorDetail(fields map[string]interface{}) string {
+	for _, key := range []string{"detail", "cause", "reason", "error", "msg", "message"} {
+		if text, ok := fields[key].(string); ok && !genericServerError(text) {
+			return strings.TrimSpace(text)
+		}
+	}
+	if nested, ok := fields["error"].(map[string]interface{}); ok {
+		return errorDetail(nested)
+	}
+	return ""
 }
 
 func (r *Request) Marshal() []byte {

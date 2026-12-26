@@ -164,7 +164,7 @@ func (r *ctrlClient) Call(ctx context.Context, request client.Request, response 
 	// should we noop right here?
 	select {
 	case <-ctx.Done():
-		return errors.Timeout("nats.jsonrpc.client", fmt.Sprintf("%v", ctx.Err()))
+		return errors.Timeout("nats.jsonrpc.client", "%v", ctx.Err())
 	default:
 	}
 
@@ -213,7 +213,7 @@ func (r *ctrlClient) call(ctx context.Context, req client.Request, resp interfac
 	if opts.Async || r.async {
 		err = r.conn.Publish(address, body)
 		if err != nil {
-			return errors.New("nats.jsonrpc.client", fmt.Sprintf("%v", err), 500)
+			return errors.InternalServerError("nats.jsonrpc.client", "%s: publish: %v", request.Method, err)
 		}
 		return nil
 	}
@@ -240,16 +240,19 @@ func (r *ctrlClient) call(ctx context.Context, req client.Request, resp interfac
 			return errors.Timeout("nats.jsonrpc.client", "%v", err)
 		}
 
-		return errors.InternalServerError("nats.jsonrpc.client", "%v", err)
+		return errors.InternalServerError("nats.jsonrpc.client", "%s: request: %v", request.Method, err)
 	}
 
 	rsp.Result = resp
-	err = json.Unmarshal(msg.Body, &rsp)
-
-	if err != nil || rsp.getError() != nil {
+	if err := json.Unmarshal(msg.Body, &rsp); err != nil {
 		log.Errorf("nats.jsonrpc.client %v %v %v", err, resp, rsp)
-		return errors.InternalServerError("nats.jsonrpc.client", "%v", err)
+		return errors.InternalServerError("nats.jsonrpc.client", "%s: decode response: %v", request.Method, err)
 	}
+	if rpcErr := rsp.getError(request.Method); rpcErr != nil {
+		log.Errorf("nats.jsonrpc.client %v", rpcErr)
+		return rpcErr
+	}
+	enrichServerError(request.Method, resp, msg.Body)
 	return nil
 }
 
